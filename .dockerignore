@@ -1,0 +1,19 @@
+**/node_modules
+**/.next
+.git
+# Never bake settings or secrets into an image; they are supplied at run time.
+**/.env
+**/.env.*
+!**/.env.example
+.platform.env
+.workos.env
+.cloudflare-token
+.local-api-key
+rzp-key-*.csv
+*.log
+
+# Infrastructure state and plans may hold secrets
+infra
+**/.terraform
+*.tfstate*
+*.tfplan

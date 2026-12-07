@@ -1,0 +1,23 @@
+node_modules
+.env
+dist
+*.log
+.DS_Store
+.cloudflare-token
+.local-api-key
+rzp-key-*.csv
+.workos.env
+.platform.env
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# Next.js
+.next/
+*.tsbuildinfo
+next-env.d.ts
+.env.local
+.env.*.local

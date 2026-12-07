@@ -1,0 +1,23 @@
+# Local gateway: docker compose up -d   (then use http://localhost:8100)
+services:
+  kong:
+    image: kong:3.9
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/kong.yml
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: "off"
+      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 55m
+      KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE: 55m
+    volumes:
+      - ./kong.yml:/kong/kong.yml:ro
+    ports:
+      - "8100:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

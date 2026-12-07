@@ -1,0 +1,101 @@
+# Kong in database-free mode: this file is the whole gateway configuration.
+#
+# The gateway owns traffic rules that are the same for every product: routing, rate limits,
+# upload size, request ids and browser access. It does not validate API keys against the
+# database, check plan quotas or meter usage; those need the customer's plan and stay in the services.
+#
+# Production: routes by host name. The Dockerfile fills in the host names and origins when the
+# image is built. The services are reached by their names inside the container environment.
+_format_version: "3.0"
+
+services:
+  - name: easydocparse-api
+    url: http://api:80
+    connect_timeout: 5000
+    read_timeout: 180000   # a long document can take minutes to read
+    write_timeout: 180000
+    routes:
+      - name: easydocparse-v1
+        hosts: ["__API_HOST__"]
+        paths: ["/v1/extract", "/v1/extractions", "/v1/webhook-secret"]
+        strip_path: false
+    plugins:
+      # Turn away requests with no API key before they reach the service.
+      - name: pre-function
+        config:
+          access:
+            - |
+              local value = kong.request.get_header("authorization") or ""
+              if not value:match("^Bearer%s+%w+_live_") then
+                return kong.response.exit(401,
+                  '{"error":{"code":"unauthorized","message":"Missing API key. Send it as: Authorization: Bearer <your API key>"}}',
+                  { ["Content-Type"] = "application/json; charset=utf-8" })
+              end
+      # Per API key. Page quotas are separate and enforced by the service.
+      - name: rate-limiting
+        config:
+          second: 10
+          minute: 120
+          policy: local
+          limit_by: header
+          header_name: Authorization
+      # Slightly above the service's own 20 MB file limit, to leave room for the form around the file.
+      - name: request-size-limiting
+        config:
+          allowed_payload_size: 21
+          size_unit: megabytes
+
+  - name: platform
+    url: http://platform:80
+    connect_timeout: 5000
+    routes:
+      - name: platform
+        hosts: ["__PLATFORM_HOST__"]
+        paths: ["/"]
+        strip_path: false
+    plugins:
+      - name: rate-limiting
+        config:
+          minute: 120
+          policy: local
+          limit_by: ip
+
+plugins:
+  # One id per request, passed to the service and returned to the caller for support.
+  - name: correlation-id
+    config:
+      header_name: X-Request-Id
+      generator: uuid
+      echo_downstream: true
+  - name: cors
+    config:
+      origins: [__ORIGINS__]
+      methods: ["GET", "POST", "DELETE", "OPTIONS"]
+      headers: ["Authorization", "Content-Type"]
+      exposed_headers: ["X-Request-Id", "RateLimit-Remaining", "RateLimit-Reset", "Retry-After"]
+      max_age: 3600
+  # Answers produced by the gateway itself use the same error shape as the services.
+  - name: post-function
+    config:
+      header_filter:
+        - |
+          if kong.response.get_source() ~= "service" then
+            local body = ({
+              [404] = '{"error":{"code":"not_found","message":"No such endpoint."}}',
+              [413] = '{"error":{"code":"file_too_large","message":"Files can be at most 20 MB."}}',
+              [429] = '{"error":{"code":"rate_limited","message":"Too many requests. Wait for the number of seconds in the Retry-After header, then try again."}}',
+              [502] = '{"error":{"code":"service_unavailable","message":"The service is not answering. Try again in a moment."}}',
+              [503] = '{"error":{"code":"service_unavailable","message":"The service is not answering. Try again in a moment."}}',
+              [504] = '{"error":{"code":"timeout","message":"The request took too long. Try again, or send a smaller document."}}',
+            })[kong.response.get_status()]
+            if body then
+              kong.ctx.plugin.body = body
+              kong.response.set_header("Content-Type", "application/json; charset=utf-8")
+              kong.response.set_header("Content-Length", #body)
+            end
+          end
+      body_filter:
+        - |
+          if kong.ctx.plugin.body then
+            kong.response.set_raw_body(kong.ctx.plugin.body)
+          end
