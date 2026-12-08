@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
+import { SignInForm } from "@/components/SignInForm";
 import { Logo } from "@/components/ui";
+import { signInMethods } from "@/lib/signin";
 
 export const metadata: Metadata = { title: "Sign in" };
 
@@ -12,6 +14,7 @@ const reasons: Record<string, string> = {
 
 export default async function Login({ searchParams }: { searchParams: Promise<{ reason?: string }> }) {
   const { reason } = await searchParams;
+  const methods = await signInMethods();
   return (
     <main className="hero-grid flex min-h-screen items-center justify-center px-5">
       <div className="w-full max-w-sm rounded-2xl bg-white p-8 shadow-xl">
@@ -23,10 +26,16 @@ export default async function Login({ searchParams }: { searchParams: Promise<{ 
             {reasons[reason]}
           </p>
         )}
-        <a href="/auth/login" className="mt-6 block rounded-lg bg-accent px-4 py-2.5 text-center text-sm font-semibold text-white transition-colors hover:bg-accent-dark">
-          Sign in
-        </a>
-        <p className="mt-4 text-xs">You will be sent to the identity provider configured for this platform.</p>
+        {methods.length ? (
+          <SignInForm methods={methods} />
+        ) : (
+          <>
+            <a href="/auth/login" className="mt-6 block rounded-lg bg-accent px-4 py-2.5 text-center text-sm font-semibold text-white transition-colors hover:bg-accent-dark">
+              Sign in
+            </a>
+            <p className="mt-4 text-xs">You will be sent to the identity provider configured for this platform.</p>
+          </>
+        )}
       </div>
     </main>
   );
