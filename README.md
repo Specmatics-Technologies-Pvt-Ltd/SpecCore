@@ -76,6 +76,12 @@ platform service, so that it can check API keys and record usage itself.
 With `IDENTITY_PROVIDER=dev` the sign-in page accepts any email with no proof. That is for trying
 the platform on your own machine; the service refuses to start with it when `NODE_ENV=production`.
 
+With WorkOS, a product can show sign-in on its own page instead of sending people to the hosted
+one. Set `WORKOS_SIGN_IN_METHODS` to the ways you have switched on in WorkOS, from `google`,
+`github`, `code` (a code sent by email) and `password`. The product reads the list from
+`GET /v1/auth/methods` and uses `/v1/auth/url?method=`, `/v1/auth/code`, `/v1/auth/code/verify` and
+`/v1/auth/password`. Left unset, sign-in goes to the hosted page as before.
+
 Emails listed in `OPERATOR_EMAILS` become operators when they sign in, and only operators can open
 the console.
 

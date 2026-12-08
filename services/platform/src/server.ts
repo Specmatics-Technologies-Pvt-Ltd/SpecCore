@@ -38,7 +38,9 @@ import {
   type Account,
   type BillingProvider,
   type Db,
+  type Identity,
   type IdentityProvider,
+  type SignInMethod,
   type Mailer,
 } from "@speccore/core";
 
@@ -141,21 +143,84 @@ export async function buildPlatform(deps: PlatformDeps, options: { logger?: bool
 
   // ---- Sign-in -------------------------------------------------------------------------------
 
-  app.get<{ Querystring: { redirect_uri?: string; state?: string; product?: string } }>("/v1/auth/url", async (request) => {
+  /** Finds or creates the account, joins the product and starts a session. */
+  async function startSession(who: Identity, joining: string | undefined) {
+    const account = await accountForIdentity(db, identity.name, who, deps.operatorEmails);
+    if (joining && (await joinProduct(db, account.id, joining))) await sendWelcome(db, mailer, account, joining);
+    const session = await createSession(db, account.id, who.sessionRef);
+    return { token: session.token, expires_at: session.expiresAt.toISOString(), account };
+  }
+
+  // Slows guessing of codes and passwords, and stops one address being flooded with codes.
+  // Kept in memory: enough for one process, and the sign-in provider has limits of its own.
+  const attempts = new Map<string, number[]>();
+  function limit(kind: string, email: string, max: number, minutes: number): void {
+    const key = `${kind}:${email}`;
+    const since = Date.now() - minutes * 60_000;
+    const recent = (attempts.get(key) ?? []).filter((at) => at > since);
+    if (recent.length >= max) throw new ApiError(429, "too_many_attempts", `Too many attempts. Wait ${minutes} minutes and try again.`);
+    recent.push(Date.now());
+    attempts.set(key, recent);
+    if (attempts.size > 10_000) for (const [k, times] of attempts) if (times.every((at) => at <= since)) attempts.delete(k);
+  }
+
+  function emailOf(value: unknown): string {
+    const email = text(value, "email").toLowerCase();
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new ApiError(400, "invalid_email", "Enter a valid email address.");
+    return email;
+  }
+
+  function offers(method: SignInMethod): void {
+    if (!identity.methods?.includes(method)) throw new ApiError(404, "not_offered", "This way of signing in is not switched on.");
+  }
+
+  // What a product may show on its own sign-in page. Empty: send the person to the hosted page.
+  app.get("/v1/auth/methods", async () => ({ methods: identity.methods ?? [] }));
+
+  app.get<{ Querystring: { redirect_uri?: string; state?: string; product?: string; method?: string } }>("/v1/auth/url", async (request) => {
     const redirectUri = allowed(request.query.redirect_uri, "redirect_uri");
     const state = text(request.query.state, "state");
-    return { url: await identity.authorizeUrl({ redirectUri, state, product: request.query.product }) };
+    const method = request.query.method;
+    if (method !== undefined) {
+      if (method !== "google" && method !== "github") throw new ApiError(400, "bad_request", '"method" must be google or github.');
+      offers(method);
+    }
+    return { url: await identity.authorizeUrl({ redirectUri, state, product: request.query.product, method }) };
   });
 
   app.post<{ Body: { code?: string; redirect_uri?: string; product?: string } }>("/v1/auth/exchange", async (request) => {
     const code = text(request.body?.code, "code");
     const redirectUri = allowed(request.body?.redirect_uri, "redirect_uri");
     const joining = request.body?.product ? await product(request.body.product) : undefined;
-    const who = await identity.exchange({ code, redirectUri, product: joining });
-    const account = await accountForIdentity(db, identity.name, who, deps.operatorEmails);
-    if (joining && (await joinProduct(db, account.id, joining))) await sendWelcome(db, mailer, account, joining);
-    const session = await createSession(db, account.id, who.sessionRef);
-    return { token: session.token, expires_at: session.expiresAt.toISOString(), account };
+    return startSession(await identity.exchange({ code, redirectUri, product: joining }), joining);
+  });
+
+  app.post<{ Body: { email?: string; product?: string } }>("/v1/auth/code", async (request) => {
+    offers("code");
+    const email = emailOf(request.body?.email);
+    const joining = request.body?.product ? await product(request.body.product) : undefined;
+    limit("send", email, 5, 15);
+    await identity.sendCode!({ email, product: joining });
+    return { sent: true };
+  });
+
+  app.post<{ Body: { email?: string; code?: string; product?: string } }>("/v1/auth/code/verify", async (request) => {
+    offers("code");
+    const email = emailOf(request.body?.email);
+    const code = text(request.body?.code, "code").replace(/\s+/g, "");
+    const joining = request.body?.product ? await product(request.body.product) : undefined;
+    limit("verify", email, 10, 15);
+    return startSession(await identity.verifyCode!({ email, code, product: joining }), joining);
+  });
+
+  app.post<{ Body: { email?: string; password?: string; product?: string } }>("/v1/auth/password", async (request) => {
+    offers("password");
+    const email = emailOf(request.body?.email);
+    const password = request.body?.password;
+    if (typeof password !== "string" || !password) throw new ApiError(400, "bad_request", '"password" is required.');
+    const joining = request.body?.product ? await product(request.body.product) : undefined;
+    limit("password", email, 10, 15);
+    return startSession(await identity.verifyPassword!({ email, password, product: joining }), joining);
   });
 
   if (identity instanceof DevIdentity) {

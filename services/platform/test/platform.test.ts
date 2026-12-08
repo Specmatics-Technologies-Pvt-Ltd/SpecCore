@@ -20,6 +20,9 @@ import {
   type BillingProvider,
   type CheckoutInput,
   type Db,
+  type Identity,
+  type IdentityProvider,
+  type SignInMethod,
 } from "@speccore/core";
 import { buildPlatform } from "../src/server";
 
@@ -135,6 +138,73 @@ describe("sign-in", () => {
     await call("POST", "/v1/auth/logout", first);
     expect((await call("GET", "/v1/me", first)).statusCode).toBe(401);
     expect((await call("GET", "/v1/me", second)).statusCode).toBe(200);
+  });
+
+  it("offers no sign-in of its own unless the provider says so", async () => {
+    expect((await call("GET", "/v1/auth/methods")).json()).toEqual({ methods: [] });
+    expect((await call("POST", "/v1/auth/code", undefined, { email: "a@example.com" })).statusCode).toBe(404);
+    expect((await call("POST", "/v1/auth/password", undefined, { email: "a@example.com", password: "x" })).statusCode).toBe(404);
+    const direct = await call("GET", `/v1/auth/url?redirect_uri=${encodeURIComponent(CALLBACK)}&state=abc&method=google`);
+    expect(direct.statusCode).toBe(404);
+  });
+
+  it("signs in with an emailed code or a password on the product's own page", async () => {
+    /** A stand-in provider: the code is always 123456 and the password is always "correct horse". */
+    class OwnPage implements IdentityProvider {
+      readonly name = "own";
+      readonly methods: SignInMethod[] = ["google", "code", "password"];
+      sent: string[] = [];
+      private who = (email: string): Identity => ({ subject: email, email, emailVerified: true });
+      async authorizeUrl(input: { state: string; method?: string }) {
+        return `https://id.example/authorize?state=${input.state}&via=${input.method ?? "hosted"}`;
+      }
+      async exchange(): Promise<Identity> {
+        throw new ApiError(401, "sign_in_failed", "No.");
+      }
+      async sendCode(input: { email: string }) {
+        this.sent.push(input.email);
+      }
+      async verifyCode(input: { email: string; code: string }) {
+        if (input.code !== "123456") throw new ApiError(401, "wrong_code", "Wrong code.");
+        return this.who(input.email);
+      }
+      async verifyPassword(input: { email: string; password: string }) {
+        if (input.password !== "correct horse") throw new ApiError(401, "wrong_password", "Wrong.");
+        return this.who(input.email);
+      }
+    }
+    const own = new OwnPage();
+    const site = await buildPlatform({ db, identity: own, billing, mailer, operatorEmails: [], allowedOrigins: [ORIGIN] });
+    const post = (url: string, payload: object) => site.inject({ method: "POST", url, payload });
+    try {
+      expect((await site.inject({ method: "GET", url: "/v1/auth/methods" })).json().methods).toEqual(["google", "code", "password"]);
+      const url = `/v1/auth/url?redirect_uri=${encodeURIComponent(CALLBACK)}&state=abc`;
+      expect((await site.inject({ method: "GET", url: `${url}&method=google` })).json().url).toContain("via=google");
+      expect((await site.inject({ method: "GET", url: `${url}&method=github` })).statusCode).toBe(404);
+
+      expect((await post("/v1/auth/code", { email: "not-an-email" })).statusCode).toBe(400);
+      expect((await post("/v1/auth/code", { email: "New@Example.com", product: "docs" })).json()).toEqual({ sent: true });
+      expect(own.sent).toEqual(["new@example.com"]);
+
+      const wrong = await post("/v1/auth/code/verify", { email: "new@example.com", code: "000000", product: "docs" });
+      expect(wrong.statusCode).toBe(401);
+      const right = await post("/v1/auth/code/verify", { email: "new@example.com", code: "123 456", product: "docs" });
+      expect(right.statusCode).toBe(200);
+      const me = await site.inject({ method: "GET", url: "/v1/me", headers: { authorization: `Bearer ${right.json().token}` } });
+      expect(me.json().subscriptions).toEqual([expect.objectContaining({ product: "docs", plan: "free" })]);
+
+      expect((await post("/v1/auth/password", { email: "new@example.com", password: "nope" })).statusCode).toBe(401);
+      expect((await post("/v1/auth/password", { email: "new@example.com", password: "correct horse" })).json().account.email).toBe("new@example.com");
+      expect((await db.query("select count(*)::int as n from accounts")).rows[0].n).toBe(1);
+
+      // Guessing is cut off: ten tries in fifteen minutes for one address.
+      let last = 0;
+      for (let i = 0; i < 10; i++) last = (await post("/v1/auth/password", { email: "guess@example.com", password: "nope" })).statusCode;
+      expect(last).toBe(401);
+      expect((await post("/v1/auth/password", { email: "guess@example.com", password: "correct horse" })).statusCode).toBe(429);
+    } finally {
+      await site.close();
+    }
   });
 
   it("rejects a forged sign-in code and an unknown session", async () => {

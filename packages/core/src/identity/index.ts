@@ -3,7 +3,7 @@ import type { Db } from "../db";
 import { ApiError } from "../errors";
 import { DevIdentity } from "./dev";
 import { OidcIdentity } from "./oidc";
-import type { Identity, IdentityProvider } from "./types";
+import type { Identity, IdentityProvider, SignInMethod } from "./types";
 import { WorkosIdentity } from "./workos";
 
 export * from "./types";
@@ -37,7 +37,13 @@ export function identityFromEnv(env: Env, platformUrl: string): IdentityProvider
           .map((pair) => pair.trim().split("=", 2))
           .filter((pair): pair is [string, string] => Boolean(pair[0] && pair[1])),
       );
-      return new WorkosIdentity({ apiKey: apiKey!, clientId: clientId!, productClientIds });
+      // WORKOS_SIGN_IN_METHODS=google,github,code,password lets products show their own sign-in page.
+      const known = ["google", "github", "code", "password"] as const;
+      const methods = (env.WORKOS_SIGN_IN_METHODS ?? "")
+        .split(",")
+        .map((name) => name.trim().toLowerCase())
+        .filter((name): name is SignInMethod => (known as readonly string[]).includes(name));
+      return new WorkosIdentity({ apiKey: apiKey!, clientId: clientId!, productClientIds, methods });
     }
     case "oidc": {
       const [issuer, clientId, clientSecret] = need(env, provider, ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"]);

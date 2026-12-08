@@ -12,7 +12,12 @@ export interface Identity {
   sessionRef?: string;
 }
 
+/** A way to sign in that a product can offer on its own page, without the provider's hosted page. */
+export type SignInMethod = "google" | "github" | "code" | "password";
+
 export interface AuthorizeInput {
+  /** Go straight to this sign-in service instead of the provider's hosted page. */
+  method?: "google" | "github";
   /** Where the provider sends the person back, with ?code=...&state=... */
   redirectUri: string;
   /** An unguessable value the caller checks on return, to stop forged sign-ins. */
@@ -38,4 +43,15 @@ export interface IdentityProvider {
    * person is again. Providers that keep no session leave this out.
    */
   logoutUrl?(sessionRef: string, returnTo: string): string;
+  /**
+   * The ways a product may offer on its own sign-in page. Left out or empty, the person is always
+   * sent to the provider's hosted page.
+   */
+  readonly methods?: SignInMethod[];
+  /** Emails the person a one-time code. Says nothing about whether the address has an account. */
+  sendCode?(input: { email: string; product?: string }): Promise<void>;
+  /** Checks an emailed code and returns who the person is. */
+  verifyCode?(input: { email: string; code: string; product?: string }): Promise<Identity>;
+  /** Checks an email and password and returns who the person is. */
+  verifyPassword?(input: { email: string; password: string; product?: string }): Promise<Identity>;
 }
