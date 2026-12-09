@@ -299,6 +299,9 @@ export async function buildPlatform(deps: PlatformDeps, options: { logger?: bool
         plan: subscription.plan,
         status: subscription.status,
         current_period_end: subscription.current_period_end,
+        cancel_at: subscription.cancel_at ?? null,
+        // Which plans can be bought right now, so a product knows what to offer.
+        billing: billing ? { provider: billing.name, plans: (await listPlans(db, id)).filter((p) => (p.priceCents ?? 0) > 0 && p.providerRefs[billing.name]).map((p) => p.name) } : null,
         limits: plan && { included: plan.included, daily: plan.daily ?? null, overage: plan.overage },
         usage: { month, day },
       };
@@ -346,8 +349,8 @@ export async function buildPlatform(deps: PlatformDeps, options: { logger?: bool
 
     me.post<{ Params: { product: string } }>("/v1/products/:product/cancel", async (request) => {
       if (!billing) throw new ApiError(503, "billing_off", "Paid plans are not available yet.");
-      await cancelSubscription(db, billing, request.user!.id, await product(request.params.product));
-      return { cancelling: true };
+      const endsAt = await cancelSubscription(db, billing, request.user!.id, await product(request.params.product));
+      return { cancelling: true, ends_at: endsAt?.toISOString() ?? null };
     });
   });
 

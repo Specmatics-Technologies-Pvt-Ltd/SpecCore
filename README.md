@@ -82,6 +82,12 @@ one. Set `WORKOS_SIGN_IN_METHODS` to the ways you have switched on in WorkOS, fr
 `GET /v1/auth/methods` and uses `/v1/auth/url?method=`, `/v1/auth/code`, `/v1/auth/code/verify` and
 `/v1/auth/password`. Left unset, sign-in goes to the hosted page as before.
 
+With `BILLING_PROVIDER=paddle`, set `PADDLE_API_KEY`, `PADDLE_WEBHOOK_SECRET` and
+`PADDLE_CHECKOUT_URL` (the product's page that loads Paddle.js), and `PADDLE_SANDBOX=true` for the
+test account. `npm run billing:setup -w @speccore/platform` creates a Paddle product and monthly
+price for each paid plan. Point a Paddle notification destination at `/v1/webhooks/paddle` with the
+`subscription.*` and `transaction.*` events. Cancelling runs to the end of the paid period.
+
 Emails listed in `OPERATOR_EMAILS` become operators when they sign in, and only operators can open
 the console.
 

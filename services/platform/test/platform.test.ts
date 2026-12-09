@@ -40,13 +40,21 @@ class FakeBilling implements BillingProvider {
     this.checkouts.push(input);
     return { subscriptionId: `sub_${this.checkouts.length}`, url: `https://pay.example/${this.checkouts.length}` };
   }
+  /** Set to make cancelling run to the end of the paid period, as Paddle does. */
+  endsAt?: Date;
+  changed: Array<[string, string]> = [];
   async cancel(id: string) {
     this.cancelled.push(id);
+    return this.endsAt;
+  }
+  async changePlan(id: string, planRef: string) {
+    this.changed.push([id, planRef]);
   }
   parseWebhook(rawBody: string, headers: Record<string, unknown>): BillingEvent {
     if (headers["x-fake-signature"] !== "good") throw new ApiError(400, "invalid_signature", "Bad signature.");
     const body = JSON.parse(rawBody);
-    return { ...body, periodEnd: body.periodEnd ? new Date(body.periodEnd) : undefined, raw: body };
+    const endsAt = body.endsAt === undefined ? undefined : body.endsAt === null ? null : new Date(body.endsAt);
+    return { ...body, periodEnd: body.periodEnd ? new Date(body.periodEnd) : undefined, endsAt, raw: body };
   }
 }
 
@@ -108,12 +116,15 @@ beforeEach(async () => {
     plans: [
       { name: "free", included: 100, daily: 25, overage: false },
       { name: "pro", included: 1000, overage: true, priceCents: 2000, currency: "USD" },
+      { name: "scale", included: 6000, overage: true, priceCents: 9000, currency: "USD" },
     ],
   });
   await registerProduct(db, { id: "mail", name: "Mail", unit: "emails", plans: [{ name: "free", included: 50, overage: false }] });
   await setProviderRef(db, "docs", "pro", "fake", "plan_pro");
   billing.checkouts = [];
   billing.cancelled = [];
+  billing.changed = [];
+  billing.endsAt = undefined;
   mailer.sent = [];
 });
 
@@ -333,6 +344,50 @@ describe("billing", () => {
     expect((await call("GET", "/v1/products/docs/subscription", token)).json()).toMatchObject({ plan: "free", status: "cancelled" });
   });
 
+  it("takes the plan from the price being billed and finds the subscription by the id the checkout started with", async () => {
+    const token = await signIn("dev@example.com", "docs");
+    await checkout(token); // started as sub_1 at the stand-in provider
+    await setProviderRef(db, "docs", "scale", "fake", "plan_scale");
+    // The provider gives the subscription its own id and reports the price, with nothing else to go on.
+    await webhook({ id: "evt_1", type: "subscription_updated", subscriptionId: "sub_real", startedAs: "sub_1", planRef: "plan_scale", endsAt: null });
+    expect((await db.query("select plan, provider_subscription_id, cancel_at from subscriptions")).rows[0]).toEqual({
+      plan: "scale",
+      provider_subscription_id: "sub_real",
+      cancel_at: null,
+    });
+    expect(mailer.sent.map((m) => m.subject).filter((subject) => /plan|payment/.test(subject))).toEqual([]); // a quiet event
+  });
+
+  it("moves a running subscription to another plan without a second checkout", async () => {
+    const token = await signIn("dev@example.com", "docs");
+    await checkout(token);
+    await webhook({ id: "evt_1", type: "subscription_active", subscriptionId: "sub_1" });
+    await setProviderRef(db, "docs", "scale", "fake", "plan_scale");
+
+    const res = await checkout(token, "scale");
+    expect(res.json()).toEqual({ checkout_url: `${ORIGIN}/billing` });
+    expect(billing.changed).toEqual([["sub_1", "plan_scale"]]);
+    expect(billing.checkouts).toHaveLength(1);
+    expect((await call("GET", "/v1/products/docs/subscription", token)).json()).toMatchObject({ plan: "scale", status: "active" });
+  });
+
+  it("keeps a cancelled plan until the paid period ends, and says which plans can be bought", async () => {
+    const token = await signIn("dev@example.com", "docs");
+    expect((await call("GET", "/v1/products/docs/subscription", token)).json().billing).toEqual({ provider: "fake", plans: ["pro"] });
+    await checkout(token);
+    await webhook({ id: "evt_1", type: "subscription_active", subscriptionId: "sub_1", periodEnd: "2027-01-07T00:00:00Z" });
+
+    billing.endsAt = new Date("2027-01-07T00:00:00Z");
+    const cancelled = await call("POST", "/v1/products/docs/cancel", token);
+    expect(cancelled.json()).toEqual({ cancelling: true, ends_at: "2027-01-07T00:00:00.000Z" });
+    const during = (await call("GET", "/v1/products/docs/subscription", token)).json();
+    expect(during).toMatchObject({ plan: "pro", status: "active" });
+    expect(new Date(during.cancel_at).toISOString()).toBe("2027-01-07T00:00:00.000Z");
+
+    await webhook({ id: "evt_2", type: "subscription_cancelled", subscriptionId: "sub_1" });
+    expect((await call("GET", "/v1/products/docs/subscription", token)).json()).toMatchObject({ plan: "free", cancel_at: null });
+  });
+
   it("refuses an unsigned webhook, a free plan and a plan the provider does not have", async () => {
     const token = await signIn("dev@example.com", "docs");
     expect((await webhook({ id: "evt_1", type: "subscription_active" }, "bad")).statusCode).toBe(400);
@@ -380,7 +435,7 @@ describe("operator console", () => {
     expect(detail.subscriptions[0]).toMatchObject({ product: "docs", plan: "pro", usage: { month: 40, day: 40 } });
 
     const settings = (await call("GET", "/v1/admin/settings", owner)).json();
-    expect(settings.billing).toMatchObject({ provider: "fake", plans: [{ product: "docs", plan: "pro", ready: true }] });
+    expect(settings.billing).toMatchObject({ provider: "fake", plans: [{ product: "docs", plan: "pro", ready: true }, { product: "docs", plan: "scale", ready: false }] });
   });
 
   it("lets an operator set a customer's plan without a payment", async () => {
@@ -505,19 +560,38 @@ describe("payment provider adapters", () => {
 
     const activated = JSON.stringify({
       event_id: "evt_1",
-      event_type: "subscription.activated",
-      data: { id: "sub_1", custom_data: { account_id: "acc_1", product: "docs", plan: "pro" }, current_billing_period: { ends_at: "2027-01-07T00:00:00Z" } },
+      event_type: "subscription.created",
+      data: {
+        id: "sub_1",
+        status: "active",
+        transaction_id: "txn_1",
+        items: [{ price: { id: "pri_pro" } }],
+        custom_data: { account_id: "acc_1", product: "docs", plan: "pro" },
+        current_billing_period: { ends_at: "2027-01-07T00:00:00Z" },
+        scheduled_change: null,
+      },
     });
     const event = paddle.parseWebhook(activated, sign(activated));
-    expect(event).toMatchObject({ id: "evt_1", type: "subscription_active", subscriptionId: "sub_1", metadata: { product: "docs" } });
+    expect(event).toMatchObject({ id: "evt_1", type: "subscription_updated", subscriptionId: "sub_1", startedAs: "txn_1", planRef: "pri_pro", endsAt: null, metadata: { product: "docs" } });
     expect(event.periodEnd?.toISOString()).toBe("2027-01-07T00:00:00.000Z");
 
-    const paid = JSON.stringify({
-      event_id: "evt_2",
-      event_type: "transaction.completed",
-      data: { subscription_id: "sub_1", currency_code: "USD", details: { totals: { grand_total: "2000" } } },
+    const ending = JSON.stringify({
+      event_id: "evt_1b",
+      event_type: "subscription.updated",
+      data: { id: "sub_1", status: "active", items: [{ price: { id: "pri_pro" } }], scheduled_change: { action: "cancel", effective_at: "2027-01-07T00:00:00Z", resume_at: null } },
     });
-    expect(paddle.parseWebhook(paid, sign(paid))).toMatchObject({ type: "payment_succeeded", amountCents: 2000, currency: "USD" });
+    expect(paddle.parseWebhook(ending, sign(ending)).endsAt?.toISOString()).toBe("2027-01-07T00:00:00.000Z");
+
+    const transaction = (id: string, origin: string) =>
+      JSON.stringify({
+        event_id: id,
+        event_type: "transaction.completed",
+        data: { id: "txn_1", origin, subscription_id: "sub_1", currency_code: "USD", items: [{ price: { id: "pri_pro" } }], details: { totals: { grand_total: "2000" } } },
+      });
+    const first = transaction("evt_2", "api");
+    expect(paddle.parseWebhook(first, sign(first))).toMatchObject({ type: "subscription_active", amountCents: 2000, currency: "USD", startedAs: "txn_1", planRef: "pri_pro" });
+    const renewal = transaction("evt_2b", "subscription_recurring");
+    expect(paddle.parseWebhook(renewal, sign(renewal))).toMatchObject({ type: "payment_succeeded", amountCents: 2000 });
 
     const cancelled = JSON.stringify({ event_id: "evt_3", event_type: "subscription.canceled", data: { id: "sub_1" } });
     expect(paddle.parseWebhook(cancelled, sign(cancelled))).toMatchObject({ type: "subscription_cancelled" });

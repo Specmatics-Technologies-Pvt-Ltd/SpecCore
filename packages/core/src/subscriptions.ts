@@ -9,6 +9,8 @@ export interface Subscription {
   provider: string | null;
   provider_subscription_id: string | null;
   current_period_end: string | null;
+  /** The day a cancelled subscription ends, while it is still running. */
+  cancel_at: string | null;
 }
 
 /** Makes sure the account has joined the product, on the free plan if it is new. Returns true the first time. */

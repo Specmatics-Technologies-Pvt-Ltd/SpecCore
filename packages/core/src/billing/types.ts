@@ -25,6 +25,7 @@ export interface CheckoutResult {
  * - subscription_active: the customer has paid for the first time; switch them to the plan.
  * - payment_succeeded: a renewal was paid.
  * - payment_failed: a charge failed; the provider is retrying.
+ * - subscription_updated: the plan, the paid period or a planned end changed; record it quietly.
  * - subscription_cancelled: the subscription has ended; move the customer back to the free plan.
  * - ignored: an event the platform does not act on.
  */
@@ -32,6 +33,7 @@ export type BillingEventType =
   | "subscription_active"
   | "payment_succeeded"
   | "payment_failed"
+  | "subscription_updated"
   | "subscription_cancelled"
   | "ignored";
 
@@ -43,6 +45,12 @@ export interface BillingEvent {
   periodEnd?: Date;
   amountCents?: number;
   currency?: string;
+  /** The provider's id of the plan now being billed. When present it decides the plan. */
+  planRef?: string;
+  /** The id the checkout was started with, when the provider gives the subscription a new one. */
+  startedAs?: string;
+  /** When a cancelled subscription will end. Null: nothing is planned. Left out: not known from this event. */
+  endsAt?: Date | null;
   /** What the adapter attached at checkout and the provider echoed back. */
   metadata?: { account_id?: string; product?: string; plan?: string };
   raw: unknown;
@@ -53,7 +61,10 @@ export type Headers = Record<string, string | string[] | undefined>;
 export interface BillingProvider {
   readonly name: string;
   createCheckout(input: CheckoutInput): Promise<CheckoutResult>;
-  cancel(subscriptionId: string): Promise<void>;
+  /** Cancels. A provider that lets the paid period run out returns the day the subscription ends. */
+  cancel(subscriptionId: string): Promise<Date | void>;
+  /** Moves a running subscription to another plan. Providers without it need a new checkout. */
+  changePlan?(subscriptionId: string, planRef: string): Promise<void>;
   /** Verifies the signature and translates the event. Throws ApiError(400, "invalid_signature") if it is not genuine. */
   parseWebhook(rawBody: string, headers: Headers): BillingEvent;
 }

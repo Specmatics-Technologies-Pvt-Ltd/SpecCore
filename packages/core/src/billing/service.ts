@@ -25,6 +25,18 @@ export async function startCheckout(
     throw new ApiError(409, "already_subscribed", `You are already on the ${plan.name} plan.`);
   }
 
+  // Already paying through this provider: move the running subscription instead of starting a second one.
+  const running = current && current.plan !== "free" && current.status === "active" && current.provider === provider.name;
+  if (running && current.provider_subscription_id && provider.changePlan) {
+    await provider.changePlan(current.provider_subscription_id, planRef);
+    await db.query("update subscriptions set plan = $3, pending_plan = null, updated_at = now() where account_id = $1 and product = $2", [
+      input.account.id,
+      input.product,
+      plan.name,
+    ]);
+    return { url: input.returnUrl };
+  }
+
   const checkout = await provider.createCheckout({
     accountId: input.account.id,
     email: input.account.email,
@@ -41,8 +53,11 @@ export async function startCheckout(
   return { url: checkout.url };
 }
 
-/** Cancels at the provider. The plan drops to free when the provider confirms with its own event. */
-export async function cancelSubscription(db: Db, provider: BillingProvider, accountId: string, product: string): Promise<void> {
+/**
+ * Cancels at the provider. The plan drops to free when the provider confirms with its own event.
+ * Returns the day the subscription ends when the provider lets the paid period run out.
+ */
+export async function cancelSubscription(db: Db, provider: BillingProvider, accountId: string, product: string): Promise<Date | null> {
   const current = await getSubscription(db, accountId, product);
   if (!current?.provider_subscription_id || current.plan === "free") {
     throw new ApiError(409, "no_subscription", "There is no paid subscription to cancel.");
@@ -50,7 +65,11 @@ export async function cancelSubscription(db: Db, provider: BillingProvider, acco
   if (current.provider !== provider.name) {
     throw new ApiError(409, "provider_mismatch", `This subscription is billed by ${current.provider}, which is not the configured provider.`);
   }
-  await provider.cancel(current.provider_subscription_id);
+  const endsAt = await provider.cancel(current.provider_subscription_id);
+  if (endsAt) {
+    await db.query("update subscriptions set cancel_at = $3, updated_at = now() where account_id = $1 and product = $2", [accountId, product, endsAt]);
+  }
+  return endsAt ?? null;
 }
 
 /**
@@ -70,6 +89,13 @@ export async function applyBillingEvent(db: Db, providerName: string, event: Bil
       );
       row = res.rows[0];
     }
+    if (!row && event.startedAs) {
+      const res = await client.query(
+        "select account_id, product, plan, pending_plan from subscriptions where provider_subscription_id = $1 for update",
+        [event.startedAs],
+      );
+      row = res.rows[0];
+    }
     if (!row && event.metadata?.account_id && event.metadata.product) {
       const res = await client.query(
         "select account_id, product, plan, pending_plan from subscriptions where account_id = $1 and product = $2 for update",
@@ -78,7 +104,13 @@ export async function applyBillingEvent(db: Db, providerName: string, event: Bil
       row = res.rows[0];
     }
 
-    const paidPlan = row ? (event.metadata?.plan ?? row.pending_plan ?? row.plan) : undefined;
+    // The price the provider is billing decides the plan; what the checkout attached is the fallback.
+    let billedPlan: string | undefined;
+    if (row && event.planRef) {
+      const res = await client.query("select name from plans where product = $1 and provider_refs ->> $2 = $3", [row.product, providerName, event.planRef]);
+      billedPlan = res.rows[0]?.name;
+    }
+    const paidPlan = row ? (billedPlan ?? event.metadata?.plan ?? row.pending_plan ?? row.plan) : undefined;
     const recorded = await client.query(
       `insert into billing_events (provider, event_id, type, account_id, product, plan, amount_cents, currency, payload)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -102,13 +134,14 @@ export async function applyBillingEvent(db: Db, providerName: string, event: Bil
 
     if (row) {
       const key = [row.account_id, row.product];
-      if (event.type === "subscription_active" || event.type === "payment_succeeded") {
+      if (event.type === "subscription_active" || event.type === "payment_succeeded" || event.type === "subscription_updated") {
         await client.query(
           `update subscriptions set plan = $3, pending_plan = null, status = 'active', provider = $4,
                   provider_subscription_id = coalesce($5, provider_subscription_id),
-                  current_period_end = coalesce($6, current_period_end), updated_at = now()
+                  current_period_end = coalesce($6, current_period_end),
+                  cancel_at = case when $7 then $8::timestamptz else cancel_at end, updated_at = now()
             where account_id = $1 and product = $2`,
-          [...key, paidPlan, providerName, event.subscriptionId ?? null, event.periodEnd ?? null],
+          [...key, paidPlan, providerName, event.subscriptionId ?? null, event.periodEnd ?? null, event.endsAt !== undefined, event.endsAt ?? null],
         );
       } else if (event.type === "payment_failed") {
         await client.query(
@@ -118,7 +151,7 @@ export async function applyBillingEvent(db: Db, providerName: string, event: Bil
       } else if (event.type === "subscription_cancelled") {
         await client.query(
           `update subscriptions set plan = 'free', pending_plan = null, status = 'cancelled',
-                  provider_subscription_id = null, current_period_end = null, updated_at = now()
+                  provider_subscription_id = null, current_period_end = null, cancel_at = null, updated_at = now()
             where account_id = $1 and product = $2`,
           key,
         );

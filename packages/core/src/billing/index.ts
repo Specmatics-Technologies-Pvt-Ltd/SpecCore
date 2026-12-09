@@ -33,7 +33,7 @@ export function billingFromEnv(env: Env): BillingProvider | null {
     }
     case "paddle": {
       const [apiKey, webhookSecret] = need(env, provider, ["PADDLE_API_KEY", "PADDLE_WEBHOOK_SECRET"]);
-      return new PaddleBilling({ apiKey: apiKey!, webhookSecret: webhookSecret!, sandbox: env.PADDLE_SANDBOX === "true" });
+      return new PaddleBilling({ apiKey: apiKey!, webhookSecret: webhookSecret!, sandbox: env.PADDLE_SANDBOX === "true", checkoutUrl: env.PADDLE_CHECKOUT_URL || undefined });
     }
     default:
       throw new Error(`BILLING_PROVIDER must be razorpay, stripe, paddle or none (got "${provider}").`);

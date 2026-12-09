@@ -1,6 +1,6 @@
 // Gives each paid plan an id at the configured billing provider.
 //
-//   npm run billing:setup -w @speccore/platform                       create missing plans (Razorpay only)
+//   npm run billing:setup -w @speccore/platform                       create missing plans (Razorpay and Paddle)
 //   npm run billing:setup -w @speccore/platform -- set <product> <plan> <id>   record an id made in the provider's dashboard
 //
 // Razorpay accounts that cannot bill in a plan's currency can override the charge, e.g.
@@ -19,8 +19,50 @@ if (command === "set") {
   if (!product || !plan || !ref) throw new Error("Usage: billing:setup -- set <product> <plan> <provider plan id>");
   if (!(await setProviderRef(db, product, plan, provider, ref))) throw new Error(`No plan "${plan}" for product "${product}".`);
   console.log(`${product}/${plan} -> ${provider} ${ref}`);
+} else if (provider === "paddle") {
+  // One Paddle product per plan, each with one monthly price. PADDLE_SANDBOX=true uses the sandbox account.
+  const base = process.env.PADDLE_SANDBOX === "true" ? "https://sandbox-api.paddle.com" : "https://api.paddle.com";
+  const paddle = async (path: string, body: unknown): Promise<Record<string, any>> => {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${process.env.PADDLE_API_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, any>;
+    if (!res.ok) throw new Error(json.error?.detail ?? `HTTP ${res.status}`);
+    return json.data;
+  };
+  const plans = await db.query(
+    `select pl.product, pl.name, pl.price_cents, pl.currency, pl.included, pr.name as product_name, pr.unit
+       from plans pl join products pr on pr.id = pl.product
+      where pl.price_cents > 0 and not (pl.provider_refs ? 'paddle') order by pl.product, pl.position`,
+  );
+  if (!plans.rowCount) console.log("Every paid plan already has a Paddle price id. Nothing to do.");
+  for (const row of plans.rows) {
+    const title = `${row.product_name} ${row.name[0].toUpperCase()}${row.name.slice(1)}`;
+    try {
+      const made = await paddle("/products", {
+        name: title,
+        tax_category: "saas",
+        description: `${row.included} ${row.unit} a month.`,
+        custom_data: { product: row.product, plan: row.name },
+      });
+      const price = await paddle("/prices", {
+        product_id: made.id,
+        description: `${title}, monthly`,
+        unit_price: { amount: String(row.price_cents), currency_code: row.currency },
+        billing_cycle: { interval: "month", frequency: 1 },
+        quantity: { minimum: 1, maximum: 1 },
+      });
+      await setProviderRef(db, row.product, row.name, "paddle", price.id);
+      console.log(`${row.product}/${row.name} -> ${price.id} (${row.price_cents / 100} ${row.currency} a month)`);
+    } catch (err) {
+      console.error(`${row.product}/${row.name}: Paddle refused (${err instanceof Error ? err.message : err}).`);
+      process.exitCode = 1;
+    }
+  }
 } else if (provider !== "razorpay") {
-  console.log(`Automatic plan creation is only built for Razorpay. For ${provider}, create the price in its dashboard, then run:`);
+  console.log(`Automatic plan creation is built for Razorpay and Paddle. For ${provider}, create the price in its dashboard, then run:`);
   console.log("  npm run billing:setup -w @speccore/platform -- set <product> <plan> <id>");
 } else {
   const overrides = new Map(
